@@ -22,6 +22,8 @@ REDIS_URL=redis://... (Railway provides automatically)
 
 ## API Endpoints
 
+- `POST /api/process-import` - Queue the complete URL import pipeline in the unified serial FIFO queue
+- `GET /api/import-jobs/:userId` - List a user's current import queue and recent history
 - `POST /api/process-video` - Submit video processing job
 - `GET /api/job-status/:jobId` - Get job status
 - `GET /health` - Health check

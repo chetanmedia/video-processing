@@ -1,4 +1,5 @@
 const fetch = require('node-fetch');
+const importCache = require('../utils/importCache');
 const FormData = require('form-data');
 const JSZip = require('jszip');
 const fs = require('fs');
@@ -10,9 +11,17 @@ const unlink = promisify(fs.unlink);
 const execPromise = promisify(exec);
 const { sendWorkoutProcessingNotification } = require('../utils/pushNotifications');
 const { uploadWorkoutSourceVideo } = require('../utils/videoStorage');
+const { storeExerciseClips } = require('../utils/exerciseClips');
 const { downloadVideo } = require('../utils/videoDownload');
 const { stitchVideos } = require('../utils/videoStitcher');
 const { ensureIosCompatibleVideo } = require('../utils/videoTranscoder');
+const { assertImportVideoDurationMs } = require('../utils/importVideoLimit');
+const { analyzeWorkoutVideo, isGeminiVideoEnabled } = require('../utils/geminiVideo');
+const {
+  isPermanentWorkoutImageUrl,
+  persistRemoteWorkoutImage,
+  uploadWorkoutImageDataUrl,
+} = require('../utils/workoutImageStorage');
 
 const FRAME_SAMPLE_STEP = 3;
 const FRAME_SAMPLE_INTERVAL_MS = FRAME_SAMPLE_STEP * 1000;
@@ -43,7 +52,21 @@ async function extractFramesFromLocalFile({
  * Process video job
  */
 module.exports = async function processVideoJob(job, supabase) {
-  const { workoutId, videoUrl, videoUrls, videoFiles, userId, caption, source, displayUrl, openAIKey } = job.data;
+  const {
+    workoutId,
+    videoUrl,
+    videoUrls,
+    videoFiles,
+    userId,
+    caption,
+    captionWorkout,
+    source,
+    displayUrl,
+    openAIKey,
+    managedByImport,
+    url: sourcePostUrl,
+    sourceKey,
+  } = job.data;
   
   // Support both file uploads and URLs
   const hasFiles = videoFiles && videoFiles.length > 0;
@@ -56,6 +79,8 @@ module.exports = async function processVideoJob(job, supabase) {
   console.log(`🎬 Starting video processing for workout ${workoutId} with ${expectedVideoCount} video(s) (${files.length} uploaded, ${urls.length} URLs)`);
   job.progress(10);
 
+  // Kept until exercise clips are cut (after markers are known); always removed.
+  let playbackPathForCleanup = null;
   try {
     const allFrames = [];
     const thumbnailFrameRef = { value: null };
@@ -71,6 +96,10 @@ module.exports = async function processVideoJob(job, supabase) {
     const totalVideos = localVideoPaths.length;
     console.log(`📊 Collected ${totalVideos} local video file(s) for processing`);
 
+    for (const videoPath of localVideoPaths) {
+      assertImportVideoDurationMs(await getVideoDurationMs(videoPath));
+    }
+
     let playbackUploadPath = null;
     if (totalVideos > 0) {
       let sourcePath = localVideoPaths[0];
@@ -83,9 +112,52 @@ module.exports = async function processVideoJob(job, supabase) {
       }
 
       playbackUploadPath = sourcePath;
+      playbackPathForCleanup = sourcePath;
     }
 
-    for (let i = 0; i < localVideoPaths.length; i++) {
+    let workoutData = null;
+    let analysisMethod = 'frames';
+
+    if (playbackUploadPath && isGeminiVideoEnabled()) {
+      try {
+        console.log('🎥 Analyzing full video with Gemini...');
+        const routine = await analyzeWorkoutVideo({
+          videoPath: playbackUploadPath,
+          caption,
+          videoDurationMs: await getVideoDurationMs(playbackUploadPath),
+        });
+        if (!routine.isWorkout) {
+          const notWorkoutError = new Error('This video does not appear to contain a workout');
+          notWorkoutError.nonRetryable = true;
+          throw notWorkoutError;
+        }
+        if (routine.exercises.length > 0) {
+          workoutData = routine;
+          analysisMethod = 'gemini';
+          allFrames.push(...await extractMarkerFrames(playbackUploadPath, routine.exercises));
+          thumbnailFrameRef.value = await extractFrameAt(playbackUploadPath, 0);
+          console.log(`✅ Gemini found ${routine.exercises.length} exercises`);
+        } else {
+          console.warn('⚠️ Gemini returned no exercises; falling back');
+        }
+      } catch (geminiError) {
+        if (geminiError.nonRetryable) {
+          throw geminiError;
+        }
+        console.warn('⚠️ Gemini video analysis failed; falling back:', geminiError.message);
+      }
+      job.progress(50);
+    }
+
+    if (!workoutData && Array.isArray(captionWorkout?.exercises) && captionWorkout.exercises.length > 0) {
+      workoutData = { ...captionWorkout };
+      analysisMethod = 'caption';
+      thumbnailFrameRef.value = playbackUploadPath
+        ? await extractFrameAt(playbackUploadPath, 0)
+        : null;
+    }
+
+    for (let i = 0; !workoutData && i < localVideoPaths.length; i++) {
       let timeOffsetMs = 0;
       for (let j = 0; j < i; j += 1) {
         timeOffsetMs += await getVideoDurationMs(localVideoPaths[j]);
@@ -121,50 +193,98 @@ module.exports = async function processVideoJob(job, supabase) {
         await unlink(localPath).catch(() => {});
       }
     }
-    if (playbackUploadPath && fs.existsSync(playbackUploadPath)) {
-      await unlink(playbackUploadPath).catch(() => {});
-    }
+    const playbackDurationMs = playbackUploadPath
+      ? await getVideoDurationMs(playbackUploadPath).catch(() => 0)
+      : 0;
     const thumbnailFrame = thumbnailFrameRef.value;
 
-    if (allFrames.length === 0) {
-      throw new Error('No frames extracted from any video');
+    if (analysisMethod === 'frames') {
+      if (allFrames.length === 0) {
+        throw new Error('No frames extracted from any video');
+      }
+
+      console.log(`📊 Total frames from ${totalVideos} video(s): ${allFrames.length}`);
+
+      console.log('🔍 Step 3: Extracting text from frames...');
+      const frameTexts = await extractTextFromFrames(allFrames, openAIKey);
+      job.progress(75);
+
+      if (!frameTexts.length) {
+        throw new Error('No text extracted from video frames');
+      }
+
+      const extractedText = frameTexts.map((frame) => frame.text).join('\n\n');
+
+      console.log('🤖 Step 4: Parsing workout with AI...');
+      workoutData = await parseWorkoutWithAI(caption, extractedText, openAIKey);
+      workoutData.exercises = assignExerciseMarkersFromFrames(
+        workoutData.exercises,
+        frameTexts,
+      );
+      workoutData.notes = `${workoutData.notes || ''}\n\n[Enhanced with video frame analysis]`.trim();
     }
-    
-    console.log(`📊 Total frames from ${totalVideos} video(s): ${allFrames.length}`);
 
-    // Step 3: Extract text from frames using OpenAI Vision
-    console.log('🔍 Step 3: Extracting text from frames...');
-    const frameTexts = await extractTextFromFrames(allFrames, openAIKey);
-    job.progress(75);
-
-    if (!frameTexts.length) {
-      throw new Error('No text extracted from video frames');
-    }
-
-    const extractedText = frameTexts.map((frame) => frame.text).join('\n\n');
-
-    // Step 4: Parse workout with AI
-    console.log('🤖 Step 4: Parsing workout with AI...');
-    const workoutData = await parseWorkoutWithAI(caption, extractedText, openAIKey);
-    workoutData.exercises = assignExerciseMarkersFromFrames(
-      workoutData.exercises,
-      frameTexts,
+    workoutData.exercises = await persistExerciseMarkerThumbnails(
+      supabase,
+      {
+        userId,
+        workoutId,
+        exercises: workoutData.exercises,
+        frames: allFrames,
+      },
     );
     console.log(
-      `📍 Assigned video markers for ${workoutData.exercises.filter((exercise) => exercise.videoStartMs != null).length}/${workoutData.exercises.length} frame-detected exercises`,
+      `📍 Assigned video markers for ${workoutData.exercises.filter((exercise) => exercise.videoStartMs != null).length}/${workoutData.exercises.length} exercises (${analysisMethod})`,
     );
+
+    // Short per-exercise clips for the phone (additive: older app builds ignore them).
+    if (playbackUploadPath && process.env.EXERCISE_CLIPS_ENABLED !== 'false') {
+      workoutData.exercises = await storeExerciseClips(supabase, {
+        sourcePath: playbackUploadPath,
+        durationMs: playbackDurationMs,
+        exercises: workoutData.exercises,
+        sourceUrl: sourcePostUrl || urls[0] || null,
+        workoutId,
+      });
+    }
+    if (playbackPathForCleanup && fs.existsSync(playbackPathForCleanup)) {
+      await unlink(playbackPathForCleanup).catch(() => {});
+    }
+    playbackPathForCleanup = null;
     job.progress(90);
 
     // Step 5: Update workout in database
     console.log('💾 Step 5: Updating workout in database...');
-    const finalDisplayUrl = (source === 'TikTok' && thumbnailFrame) ? thumbnailFrame : displayUrl;
+    let finalDisplayUrl = displayUrl;
+    if (!isPermanentWorkoutImageUrl(displayUrl)) {
+      const persistedRemote = await persistRemoteWorkoutImage(supabase, displayUrl, {
+        userId,
+        workoutId,
+        name: 'cover',
+        source,
+      });
+      if (persistedRemote) {
+        finalDisplayUrl = persistedRemote;
+      } else if (thumbnailFrame) {
+        const uploadedCover = await uploadWorkoutImageDataUrl(supabase, thumbnailFrame, {
+          userId,
+          workoutId,
+          name: 'cover',
+        });
+        if (uploadedCover) {
+          finalDisplayUrl = uploadedCover;
+        } else if (!String(displayUrl || '').startsWith('data:image')) {
+          finalDisplayUrl = displayUrl;
+        }
+      }
+    }
     
     await updateWorkout(supabase, workoutId, {
       exercises: workoutData.exercises,
       name: workoutData.name,
       duration: workoutData.duration,
       difficulty: workoutData.difficulty,
-      notes: workoutData.notes + '\n\n[Enhanced with video frame analysis]',
+      notes: workoutData.notes,
       displayUrl: finalDisplayUrl,
       status: 'completed',
       ...(permanentVideoUrls.length > 0
@@ -174,6 +294,12 @@ module.exports = async function processVideoJob(job, supabase) {
           }
         : {}),
     });
+
+    // Make this post free to import for the next user (URL imports only).
+    if (sourceKey) {
+      await importCache.tagWorkoutSourceKey(supabase, workoutId, sourceKey);
+      await importCache.cacheWorkoutById(supabase, sourceKey, workoutId);
+    }
 
     job.progress(100);
     console.log(`✅ Workout ${workoutId} processed successfully`);
@@ -199,21 +325,54 @@ module.exports = async function processVideoJob(job, supabase) {
     };
 
   } catch (error) {
+    if (playbackPathForCleanup && fs.existsSync(playbackPathForCleanup)) {
+      await unlink(playbackPathForCleanup).catch(() => {});
+    }
     console.error(`❌ Error processing workout ${workoutId}:`, error.message);
+
+    // The unified URL-import processor owns retries, final status, and failure
+    // notifications. Let it handle the error instead of completing at "processing".
+    if (managedByImport) {
+      throw error;
+    }
 
     // Check if it's a rate limit error
     const isRateLimitError = error.message.includes('429');
     
     if (isRateLimitError) {
-      // For rate limits: keep status as processing, don't throw (prevents retry)
-      console.log(`⏳ Rate limit hit for workout ${workoutId}, marking for manual retry`);
+      const maxAttempts = Number(job.opts?.attempts || 1);
+      const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
+      console.log(
+        `⏳ Rate limit hit for workout ${workoutId}; `
+        + (isFinalAttempt ? 'no retries remain' : 'returning it to the unified queue'),
+      );
       await updateWorkout(supabase, workoutId, {
-        status: 'processing', // Keep as processing
-        notes: '⏳ Hit API rate limit. Please wait 1-2 minutes and check back.',
+        status: isFinalAttempt ? 'failed' : 'processing',
+        processingError: isFinalAttempt ? error.message : null,
+        notes: isFinalAttempt
+          ? 'Processing failed after repeated API rate limits.'
+          : '⏳ Hit API rate limit. Retrying automatically.',
       });
-      // Don't throw - this prevents Bull from retrying
-      return { success: false, error: 'Rate limit - no auto retry' };
+      if (isFinalAttempt) {
+        try {
+          await sendWorkoutProcessingNotification(
+            supabase,
+            userId,
+            'Workout',
+            false,
+            workoutId,
+          );
+        } catch (notifError) {
+          console.warn('⚠️ Failed to send rate-limit failure notification:', notifError.message);
+        }
+      }
+      // Throw so Bull applies the queue's exponential retry policy and records
+      // the final attempt as failed instead of completed.
+      throw error;
     } else {
+      if (error.nonRetryable && typeof job.discard === 'function') {
+        job.discard();
+      }
       // Mark workout as permanently failed for other errors
       await updateWorkout(supabase, workoutId, {
         status: 'failed',
@@ -260,6 +419,49 @@ async function getVideoDurationMs(videoPath) {
 }
 
 /**
+ * Grab a single JPEG frame at timeMs as a data URL.
+ */
+async function extractFrameAt(videoPath, timeMs) {
+  const outputPath = path.join('/tmp', `frame_${Date.now()}_${Math.round(timeMs)}.jpg`);
+  try {
+    await execPromise(
+      `ffmpeg -y -ss ${(Math.max(0, timeMs) / 1000).toFixed(3)} -i "${videoPath}" -frames:v 1 -q:v 3 "${outputPath}"`,
+      { timeout: 30000, maxBuffer: 1024 * 1024 },
+    );
+    if (!fs.existsSync(outputPath)) {
+      return null;
+    }
+    return `data:image/jpeg;base64,${fs.readFileSync(outputPath).toString('base64')}`;
+  } catch (error) {
+    console.warn(`⚠️ Could not grab frame at ${timeMs}ms:`, error.message);
+    return null;
+  } finally {
+    await unlink(outputPath).catch(() => {});
+  }
+}
+
+/**
+ * One thumbnail per exercise, taken partway into its segment so the movement
+ * is visible, keyed by videoStartMs for persistExerciseMarkerThumbnails.
+ */
+async function extractMarkerFrames(videoPath, exercises) {
+  const frames = [];
+  for (const exercise of exercises) {
+    if (typeof exercise.videoStartMs !== 'number') {
+      continue;
+    }
+    const segmentMs = typeof exercise.videoEndMs === 'number'
+      ? exercise.videoEndMs - exercise.videoStartMs
+      : 0;
+    const dataUrl = await extractFrameAt(videoPath, exercise.videoStartMs + segmentMs * 0.4);
+    if (dataUrl) {
+      frames.push({ dataUrl, timeMs: exercise.videoStartMs });
+    }
+  }
+  return frames;
+}
+
+/**
  * Extract frames from video using local FFmpeg.
  * Returns sampled frames every FRAME_SAMPLE_STEP seconds with timestamps.
  */
@@ -281,11 +483,8 @@ async function extractFrames(videoPath, timeOffsetMs = 0) {
   console.log('🎞️ Extracting frames with local FFmpeg...');
   
   try {
-    // Extract 1 frame per second using FFmpeg
-    // -i: input file
-    // -vf fps=1: extract 1 frame per second
-    // -q:v 2: high quality (1-31, lower is better)
-    const command = `ffmpeg -i "${videoPath}" -vf fps=1 -q:v 2 "${framesDir}/frame_%04d.png"`;
+    // Write only the frames GPT/markers use: one still every FRAME_SAMPLE_STEP seconds.
+    const command = `ffmpeg -i "${videoPath}" -vf fps=1/${FRAME_SAMPLE_STEP} -q:v 2 "${framesDir}/frame_%04d.png"`;
     
     console.log(`🔧 FFmpeg command: ${command}`);
     
@@ -314,12 +513,12 @@ async function extractFrames(videoPath, timeOffsetMs = 0) {
     const frames = [];
     let firstFrame = null;
     
-    for (let i = 0; i < frameFiles.length; i += FRAME_SAMPLE_STEP) {
+    for (let i = 0; i < frameFiles.length; i += 1) {
       const framePath = path.join(framesDir, frameFiles[i]);
       const imageBuffer = fs.readFileSync(framePath);
       const base64 = imageBuffer.toString('base64');
       const dataUrl = `data:image/png;base64,${base64}`;
-      const timeMs = timeOffsetMs + i * 1000;
+      const timeMs = timeOffsetMs + i * FRAME_SAMPLE_INTERVAL_MS;
       frames.push({ dataUrl, timeMs });
 
       if (i === 0) {
@@ -333,7 +532,7 @@ async function extractFrames(videoPath, timeOffsetMs = 0) {
     }
     fs.rmdirSync(framesDir);
     
-    console.log(`✅ Extracted ${frames.length} frames from ${frameFiles.length} total (every ${FRAME_SAMPLE_STEP} seconds)`);
+    console.log(`✅ Extracted ${frames.length} frames (every ${FRAME_SAMPLE_STEP} seconds)`);
     return { frames, firstFrame };
     
   } catch (error) {
@@ -436,6 +635,64 @@ function normalizeExerciseMatchText(value) {
     .trim();
 }
 
+function findFrameDataUrl(frames, timeMs) {
+  if (!Array.isArray(frames) || typeof timeMs !== 'number') {
+    return null;
+  }
+
+  const exact = frames.find((frame) => frame?.timeMs === timeMs && frame.dataUrl);
+  if (exact?.dataUrl) {
+    return exact.dataUrl;
+  }
+
+  let closest = null;
+  let closestDelta = Number.POSITIVE_INFINITY;
+  for (const frame of frames) {
+    if (!frame?.dataUrl || typeof frame.timeMs !== 'number') {
+      continue;
+    }
+    const delta = Math.abs(frame.timeMs - timeMs);
+    if (delta < closestDelta) {
+      closest = frame;
+      closestDelta = delta;
+    }
+  }
+
+  return closest?.dataUrl || null;
+}
+
+async function persistExerciseMarkerThumbnails(supabase, { userId, workoutId, exercises, frames }) {
+  if (!Array.isArray(exercises) || exercises.length === 0) {
+    return exercises;
+  }
+
+  const updated = [];
+  for (let index = 0; index < exercises.length; index += 1) {
+    const exercise = exercises[index];
+    const dataUrl = findFrameDataUrl(frames, exercise?.videoStartMs);
+    if (!dataUrl) {
+      updated.push(exercise);
+      continue;
+    }
+
+    const uploaded = await uploadWorkoutImageDataUrl(supabase, dataUrl, {
+      userId,
+      workoutId,
+      name: `marker_${index}_${exercise.videoStartMs || 0}`,
+    });
+
+    updated.push(
+      uploaded
+        ? { ...exercise, markerThumbnailUri: uploaded }
+        : exercise,
+    );
+  }
+
+  const stored = updated.filter((exercise) => exercise.markerThumbnailUri).length;
+  console.log(`🖼️ Stored ${stored}/${updated.length} exercise marker thumbnails`);
+  return updated;
+}
+
 function findFirstFrameForExercise(exerciseName, frameTexts) {
   const normalizedName = normalizeExerciseMatchText(exerciseName);
   if (!normalizedName) {
@@ -505,7 +762,18 @@ function assignExerciseMarkersFromFrames(exercises, frameTexts) {
  * Parse workout using OpenAI
  */
 async function parseWorkoutWithAI(caption, extractedText, openAIKey) {
-  const combinedText = `${caption}\n\n=== EXTRACTED FROM VIDEO FRAMES ===\n${extractedText}`;
+  const cleanedCaption = String(caption || '')
+    .replace(/FITSAVER_EXTRACT_FROM_VIDEO/g, '')
+    .trim();
+  const combinedText = `CAPTION AND VIDEO TRANSCRIPT:
+${cleanedCaption || '(none)'}
+
+=== EXTRACTED FROM VIDEO FRAMES ===
+${extractedText}
+
+Use the video frames as the source of truth for the exercise list, reps, and order.
+Use the caption/transcript to fill missing names, rounds, rest, or notes.
+Do not invent exercises that are not in the frames or caption.`;
 
   const response = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
@@ -517,7 +785,7 @@ async function parseWorkoutWithAI(caption, extractedText, openAIKey) {
       model: 'gpt-4o-mini',
       messages: [{
         role: 'system',
-        content: 'You are a fitness expert. Extract workout information from the text and return ONLY a valid JSON object with this structure: {"name": "workout name", "exercises": [{"name": "exercise", "reps": "10", "sets": "3", "notes": ""}], "duration": "45 min", "difficulty": "Intermediate", "notes": "any additional notes"}. Do not include any explanation or markdown.',
+        content: 'You are a fitness expert. Build the workout from the video frames plus the caption/transcript. Prefer on-screen exercise text from frames. Use the caption/transcript for extra context. Ignore FITSAVER_EXTRACT_FROM_VIDEO placeholders. Do not invent exercises. Return ONLY a valid JSON object with this structure: {"name": "workout name", "exercises": [{"name": "exercise", "reps": "10", "sets": "3", "notes": ""}], "duration": "45 min", "difficulty": "Intermediate", "notes": "any additional notes"}. Do not include any explanation or markdown.',
       }, {
         role: 'user',
         content: combinedText,
@@ -568,7 +836,9 @@ async function updateWorkout(supabase, workoutId, updates) {
   if (updates.displayUrl) updateData.display_url = updates.displayUrl;
   if (updates.videoUrl) updateData.video_url = updates.videoUrl;
   if (updates.storedVideoUrls) updateData.stored_video_urls = updates.storedVideoUrls;
-  if (updates.processingError) updateData.processing_error = updates.processingError;
+  if (updates.processingError !== undefined) {
+    updateData.processing_error = updates.processingError;
+  }
 
   if (Object.keys(updateData).length === 0) {
     return;

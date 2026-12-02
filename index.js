@@ -49,27 +49,46 @@ const videoQueue = new Queue('video-processing', process.env.REDIS_URL || 'redis
       type: 'exponential',
       delay: 60000, // Start with 1 minute delay (rate limits reset per minute)
     },
-    removeOnComplete: true, // Clean up completed jobs
-    removeOnFail: false, // Keep failed jobs for debugging
+    // Keep a short, bounded history for onboarding and the import queue screen.
+    removeOnComplete: { age: 7 * 24 * 60 * 60, count: 100 },
+    removeOnFail: { age: 7 * 24 * 60 * 60, count: 100 },
   },
 });
 
 // Import job processor
 const processVideoJob = require('./processors/videoProcessor');
+const processImportJob = require('./processors/importProcessor');
 const { stitchAndStoreWorkoutVideo } = require('./utils/stitchAndStoreWorkoutVideo');
 const workoutOpenAi = require('./utils/workoutOpenAi');
 const apifyCaption = require('./utils/apifyCaption');
 const { sendSocialActivityNotification } = require('./utils/pushNotifications');
 
-// Process jobs with concurrency
-// Process up to N jobs simultaneously (configurable via env var)
-const CONCURRENCY = parseInt(process.env.QUEUE_CONCURRENCY || '5', 10);
-console.log(`📊 Queue concurrency set to: ${CONCURRENCY}`);
+function envConcurrency(name, fallback) {
+  const parsed = Number.parseInt(process.env[name], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
-videoQueue.process(CONCURRENCY, async (job) => {
-  console.log(`🎬 Processing job ${job.id}...`);
+// Caption scrape/parse can overlap. Video analysis is heavier (FFmpeg + vision).
+const URL_IMPORT_CONCURRENCY = envConcurrency('URL_IMPORT_CONCURRENCY', 4);
+const VIDEO_CONCURRENCY = envConcurrency('VIDEO_CONCURRENCY', 3);
+console.log(
+  `📊 Queue concurrency — url-import: ${URL_IMPORT_CONCURRENCY}, video: ${VIDEO_CONCURRENCY}`,
+);
+
+async function routeQueuedJob(job) {
+  const isUrlImport = job.name === 'url-import' || job.data?.jobType === 'url-import';
+  if (isUrlImport) {
+    console.log(`🌐 Processing URL import job ${job.id}...`);
+    return await processImportJob(job, supabase, videoQueue);
+  }
+  console.log(`🎬 Processing video job ${job.id}...`);
   return await processVideoJob(job, supabase);
-});
+}
+
+videoQueue.process('url-import', URL_IMPORT_CONCURRENCY, routeQueuedJob);
+videoQueue.process('video', VIDEO_CONCURRENCY, routeQueuedJob);
+// Drain unnamed jobs from before named processors existed.
+videoQueue.process(VIDEO_CONCURRENCY, routeQueuedJob);
 
 // Job event handlers
 videoQueue.on('completed', (job, result) => {
@@ -113,12 +132,12 @@ app.post('/api/notify-social-activity', async (req, res) => {
 
 app.post('/api/validate-workout', async (req, res) => {
   try {
-    const { text } = req.body;
+    const { text, hashtags } = req.body;
     if (!text || typeof text !== 'string') {
       return res.status(400).json({ error: 'Missing required field: text' });
     }
 
-    const result = await workoutOpenAi.validateWorkoutContent(text);
+    const result = await workoutOpenAi.validateWorkoutContent(text, hashtags);
     res.json(result);
   } catch (error) {
     console.error('❌ validate-workout failed:', error.message);
@@ -164,6 +183,25 @@ app.post('/api/extract-caption', async (req, res) => {
   }
 });
 
+app.post('/api/import-duration', async (req, res) => {
+  try {
+    const { url } = req.body;
+    if (!url || typeof url !== 'string') {
+      return res.status(400).json({ error: 'Missing required field: url' });
+    }
+
+    const videoDurationSec = await apifyCaption.getImportVideoDurationSec(url);
+    res.json({
+      videoDurationSec: typeof videoDurationSec === 'number' && Number.isFinite(videoDurationSec)
+        ? videoDurationSec
+        : null,
+    });
+  } catch (error) {
+    console.error('❌ import-duration failed:', error.message);
+    res.json({ videoDurationSec: null });
+  }
+});
+
 app.post('/api/extract-image-text', async (req, res) => {
   try {
     const { imageUrl } = req.body;
@@ -191,6 +229,193 @@ app.post('/api/extract-frame-text', async (req, res) => {
   } catch (error) {
     console.error('❌ extract-frame-text failed:', error.message);
     res.status(500).json({ error: 'Failed to extract frame text', message: error.message });
+  }
+});
+
+// Queue the complete URL import pipeline: scrape → validate → parse → optional video analysis.
+app.post('/api/process-import', async (req, res) => {
+  try {
+    const { workoutId, userId, url, source, retry, consumeQuota } = req.body || {};
+    if (!workoutId || !userId || !url || typeof url !== 'string') {
+      return res.status(400).json({
+        error: 'Missing required fields: workoutId, userId, url',
+      });
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      return res.status(400).json({ error: 'Invalid import URL' });
+    }
+    if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+      return res.status(400).json({ error: 'Import URL must use http or https' });
+    }
+
+    const { data: placeholder, error: lookupError } = await supabase
+      .from('workouts')
+      .select('id')
+      .eq('id', workoutId)
+      .eq('local_user_id', userId)
+      .maybeSingle();
+
+    if (lookupError) {
+      throw new Error(`Could not verify import placeholder: ${lookupError.message}`);
+    }
+    if (!placeholder) {
+      if (retry !== true) {
+        return res.status(404).json({ error: 'Import placeholder not found for this user' });
+      }
+
+      const { error: insertError } = await supabase.from('workouts').insert({
+        id: String(workoutId),
+        local_user_id: userId,
+        name: typeof source === 'string' && source ? `${source} import` : 'Imported Workout',
+        url,
+        source: typeof source === 'string' ? source : null,
+        status: 'processing',
+        processing_error: null,
+        exercises: [{ name: 'Processing...check back later', reps: '', sets: '', notes: '' }],
+        imported_at: new Date().toISOString(),
+      });
+      if (insertError) {
+        console.error('❌ Could not recreate import placeholder:', insertError.message);
+        return res.status(404).json({ error: 'Import placeholder not found for this user' });
+      }
+    }
+
+    const jobId = `import-${workoutId}`;
+    let existingJob = await videoQueue.getJob(jobId);
+    if (existingJob && retry === true) {
+      const state = await existingJob.getState();
+      if (state === 'failed' || state === 'completed') {
+        await existingJob.remove();
+        existingJob = null;
+      }
+    }
+    if (retry === true) {
+      const followUp = await videoQueue.getJob(`video-${workoutId}`);
+      if (followUp) {
+        const followUpState = await followUp.getState();
+        if (followUpState === 'failed' || followUpState === 'completed') {
+          await followUp.remove();
+        }
+      }
+    }
+    const job = existingJob || await videoQueue.add(
+      'url-import',
+      {
+        jobType: 'url-import',
+        workoutId,
+        userId,
+        url,
+        source: typeof source === 'string' ? source : undefined,
+        consumeQuota: consumeQuota === true,
+      },
+      { jobId },
+    );
+    if (!existingJob && retry === true) {
+      const { error: retryUpdateError } = await supabase
+        .from('workouts')
+        .update({ status: 'processing', processing_error: null })
+        .eq('id', workoutId)
+        .eq('local_user_id', userId);
+      if (retryUpdateError) {
+        console.warn(`⚠️ Could not reset retry status for ${workoutId}:`, retryUpdateError.message);
+      }
+    }
+
+    res.json({
+      success: true,
+      jobId: job.id,
+      queue: 'unified',
+      message: existingJob ? 'Import already queued' : 'Import processing started',
+    });
+  } catch (error) {
+    console.error('❌ Error submitting URL import:', error);
+    res.status(500).json({
+      error: 'Failed to submit URL import',
+      message: error.message,
+    });
+  }
+});
+
+function clientJobStatus(state) {
+  return state === 'delayed' || state === 'paused' ? 'waiting' : state;
+}
+
+async function serializeImportJob(job, positionById) {
+  const state = await job.getState();
+  const status = clientJobStatus(state);
+  const failedReason = status === 'failed' ? job.failedReason || 'Import failed' : undefined;
+  const result = job.returnvalue && typeof job.returnvalue === 'object' ? job.returnvalue : {};
+
+  return {
+    jobId: String(job.id),
+    workoutId: job.data?.workoutId,
+    status,
+    progress: Number(job.progress()) || 0,
+    position: status === 'waiting' ? positionById.get(String(job.id)) : undefined,
+    source: job.data?.source || null,
+    url: job.data?.url || null,
+    quotaConsumed: job.data?.quotaConsumed === true,
+    workoutName: result.workoutName || null,
+    submittedAt: job.timestamp ? new Date(job.timestamp).toISOString() : null,
+    startedAt: job.processedOn ? new Date(job.processedOn).toISOString() : null,
+    completedAt: job.finishedOn ? new Date(job.finishedOn).toISOString() : null,
+    error: failedReason,
+  };
+}
+
+// List recent and current URL imports for one user. Current jobs are returned
+// first in queue order, followed by the most recently completed/failed jobs.
+app.get('/api/import-jobs/:userId', async (req, res) => {
+  try {
+    const { userId } = req.params;
+    if (!userId) {
+      return res.status(400).json({ error: 'Missing userId' });
+    }
+
+    const [active, waiting, delayed, completed, failed] = await Promise.all([
+      videoQueue.getActive(),
+      videoQueue.getWaiting(),
+      videoQueue.getDelayed(),
+      videoQueue.getCompleted(0, 99),
+      videoQueue.getFailed(0, 99),
+    ]);
+    const waitingJobs = [...waiting, ...delayed];
+    const positionById = new Map(
+      waitingJobs.map((job, index) => [String(job.id), index + 1]),
+    );
+    const jobs = [...active, ...waitingJobs, ...completed, ...failed]
+      .filter((job) => job.data?.userId === userId);
+    const serialized = await Promise.all(
+      jobs.map((job) => serializeImportJob(job, positionById)),
+    );
+    const statusRank = { active: 0, waiting: 1, failed: 2, completed: 3 };
+    const byWorkout = new Map();
+    for (const item of serialized) {
+      const key = item.workoutId || item.jobId;
+      const existing = byWorkout.get(key);
+      if (!existing || (statusRank[item.status] ?? 9) < (statusRank[existing.status] ?? 9)) {
+        byWorkout.set(key, item);
+      }
+    }
+    const deduped = [...byWorkout.values()];
+    const current = deduped.filter(
+      (job) => job.status === 'active' || job.status === 'waiting',
+    );
+    const history = deduped
+      .filter((job) => job.status === 'completed' || job.status === 'failed')
+      .sort((a, b) => Date.parse(b.completedAt || '') - Date.parse(a.completedAt || ''));
+
+    res.json({ jobs: [...current, ...history] });
+  } catch (error) {
+    console.error('❌ Error listing import jobs:', error);
+    res.status(500).json({
+      error: 'Failed to list import jobs',
+      message: error.message,
+    });
   }
 });
 
@@ -234,7 +459,7 @@ app.post('/api/process-video-upload', upload.array('videos', 10), async (req, re
     const videoPaths = uploadedFiles.map(file => file.path);
 
     // Add job to queue with local file paths
-    const job = await videoQueue.add({
+    const job = await videoQueue.add('video', {
       workoutId,
       videoFiles: videoPaths, // Local file paths instead of URLs
       userId,
@@ -275,7 +500,7 @@ app.post('/api/process-video', async (req, res) => {
     console.log(`📥 Received video processing request for workout ${workoutId} with ${urls.length} video(s)`);
 
     // Add job to queue
-    const job = await videoQueue.add({
+    const job = await videoQueue.add('video', {
       workoutId,
       videoUrls: urls, // Now sending array
       userId,
@@ -334,6 +559,89 @@ app.post('/api/stitch-and-store-video', async (req, res) => {
   }
 });
 
+app.post('/api/import-jobs/:jobId/cancel', async (req, res) => {
+  try {
+    const { jobId } = req.params;
+    const { userId } = req.body || {};
+    if (!userId || typeof userId !== 'string') {
+      return res.status(400).json({ error: 'Missing required field: userId' });
+    }
+
+    const job = await videoQueue.getJob(jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+    if (job.data?.userId !== userId) {
+      return res.status(403).json({ error: 'This import does not belong to this user' });
+    }
+
+    const state = await job.getState();
+    const status = clientJobStatus(state);
+    if (status === 'active') {
+      return res.status(409).json({
+        error: 'This import is already processing',
+        message: 'You can remove it if it fails, or after it finishes.',
+      });
+    }
+
+    const workoutId = job.data?.workoutId;
+    const shouldDeleteWorkout = status === 'waiting' || status === 'failed';
+    const shouldRefundQuota = job.data?.quotaConsumed === true && shouldDeleteWorkout;
+
+    await job.remove();
+    if (workoutId) {
+      for (const companionId of [`import-${workoutId}`, `video-${workoutId}`]) {
+        if (companionId === String(jobId)) continue;
+        const companion = await videoQueue.getJob(companionId);
+        if (!companion) continue;
+        const companionStatus = clientJobStatus(await companion.getState());
+        if (companionStatus === 'waiting' || companionStatus === 'failed') {
+          await companion.remove();
+        }
+      }
+    }
+
+    if (shouldRefundQuota) {
+      try {
+        const { data: user } = await supabase
+          .from('users')
+          .select('imports_used, sub_type')
+          .eq('id', userId)
+          .maybeSingle();
+        const isPaid = ['Annual', 'Annual_Offer', 'Monthly', 'Lifetime'].includes(user?.sub_type);
+        const used = Number(user?.imports_used || 0);
+        if (!isPaid && used > 0) {
+          await supabase
+            .from('users')
+            .update({ imports_used: used - 1 })
+            .eq('id', userId);
+        }
+      } catch (quotaError) {
+        console.warn('⚠️ Could not refund import quota after cancel:', quotaError.message);
+      }
+    }
+
+    if (shouldDeleteWorkout && workoutId) {
+      const { error: deleteError } = await supabase
+        .from('workouts')
+        .delete()
+        .eq('id', workoutId)
+        .eq('local_user_id', userId);
+      if (deleteError) {
+        console.warn(`⚠️ Cancelled job ${jobId}, but workout delete failed:`, deleteError.message);
+      }
+    }
+
+    res.json({ success: true, jobId, workoutId: workoutId || null });
+  } catch (error) {
+    console.error('❌ Error cancelling import job:', error);
+    res.status(500).json({
+      error: 'Failed to remove import',
+      message: error.message,
+    });
+  }
+});
+
 // Get job status
 app.get('/api/job-status/:jobId', async (req, res) => {
   try {
@@ -344,14 +652,31 @@ app.get('/api/job-status/:jobId', async (req, res) => {
       return res.status(404).json({ error: 'Job not found' });
     }
 
-    const state = await job.getState();
-    const progress = job.progress();
+    let resolvedJob = job;
+    let state = await resolvedJob.getState();
+    let clientStatus = clientJobStatus(state);
+
+    // URL import can finish after scrape and hand off to a video job.
+    if (
+      clientStatus === 'completed' &&
+      resolvedJob.returnvalue?.path === 'video-queued' &&
+      resolvedJob.data?.workoutId
+    ) {
+      const followUp = await videoQueue.getJob(`video-${resolvedJob.data.workoutId}`);
+      if (followUp) {
+        resolvedJob = followUp;
+        state = await resolvedJob.getState();
+        clientStatus = clientJobStatus(state);
+      }
+    }
+
+    const progress = resolvedJob.progress();
 
     res.json({
-      jobId: job.id,
-      status: state,
+      jobId: resolvedJob.id,
+      status: clientStatus,
       progress,
-      workoutId: job.data.workoutId,
+      workoutId: resolvedJob.data.workoutId,
     });
   } catch (error) {
     console.error('❌ Error getting job status:', error);
@@ -372,6 +697,11 @@ app.get('/api/stats', async (req, res) => {
       completed: counts.completed,
       failed: counts.failed,
       delayed: counts.delayed,
+      concurrency: {
+        urlImport: URL_IMPORT_CONCURRENCY,
+        video: VIDEO_CONCURRENCY,
+      },
+      queue: 'split',
     });
   } catch (error) {
     console.error('❌ Error getting stats:', error);

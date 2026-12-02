@@ -4,6 +4,7 @@ const { promisify } = require('util');
 const { downloadVideo } = require('./videoDownload');
 const { stitchVideos } = require('./videoStitcher');
 const { uploadWorkoutSourceVideo } = require('./videoStorage');
+const { persistCoverFromLocalVideo } = require('./workoutImageStorage');
 
 const unlink = promisify(fs.unlink);
 
@@ -15,6 +16,7 @@ async function stitchAndStoreWorkoutVideo(supabase, {
   userId,
   videoUrls,
   source,
+  extractCover = false,
 }) {
   const urls = [...new Set((videoUrls || []).filter(Boolean))];
   if (!urls.length) {
@@ -39,6 +41,15 @@ async function stitchAndStoreWorkoutVideo(supabase, {
       index: 'stitched',
     });
 
+    let coverUrl = null;
+    if (extractCover) {
+      coverUrl = await persistCoverFromLocalVideo(supabase, finalPath, {
+        userId,
+        workoutId,
+        name: 'cover',
+      });
+    }
+
     await unlink(finalPath).catch(() => {});
 
     if (!permanentUrl) {
@@ -49,6 +60,7 @@ async function stitchAndStoreWorkoutVideo(supabase, {
       success: true,
       permanentUrl,
       storedVideoUrls: [permanentUrl],
+      coverUrl,
     };
   } finally {
     for (const localPath of downloadedPaths) {

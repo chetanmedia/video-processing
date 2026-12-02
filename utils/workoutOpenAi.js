@@ -34,39 +34,83 @@ async function chatCompletion(body) {
   return data.choices?.[0]?.message?.content || '';
 }
 
-async function validateWorkoutContent(text) {
-  const content = await chatCompletion({
-    model: 'gpt-4o-mini',
-    messages: [
-      {
-        role: 'system',
-        content:
-          'You are a fitness content validator. Determine if the provided text is related to workouts, exercises, or fitness training.',
-      },
-      {
-        role: 'user',
-        content: `Is the following content related to workouts, exercises, or fitness training?
-
-CONTENT:
-${text}
-
-Return ONLY valid JSON in this exact format (no markdown, no explanation):
-{
-  "isWorkout": true or false,
-  "reason": "Brief explanation (1 sentence)"
+function normalizeHashtags(hashtags) {
+  if (!Array.isArray(hashtags)) return [];
+  return [...new Set(
+    hashtags
+      .map((tag) => {
+        if (typeof tag !== 'string') return '';
+        const value = tag.trim();
+        if (!value) return '';
+        return value.startsWith('#') ? value : `#${value}`;
+      })
+      .filter(Boolean),
+  )];
 }
 
-Guidelines:
-- Return true if content describes exercises, workouts, training routines, fitness movements, or exercise instructions
-- Return false if content is about recipes, general lifestyle, product reviews, non-fitness activities, or unrelated topics
-- Even if there are NO structured exercises listed, if the content discusses workout activities, training, or exercise movements, return true`,
-      },
-    ],
-    temperature: 0.1,
-    max_tokens: 150,
+function hashtagsFromText(text) {
+  const value = String(text || '');
+  const hashed = value.match(/#[\w]+/g) || [];
+  const lineMatch = value.match(/Hashtags:\s*(.+)/i);
+  const fromLine = lineMatch?.[1]
+    ? lineMatch[1]
+        .split(/[\s,]+/)
+        .map((token) => token.trim())
+        .filter((token) => token && token !== '[object Object]')
+        .map((token) => (token.startsWith('#') ? token : `#${token}`))
+    : [];
+  return [...hashed, ...fromLine];
+}
+
+function captionForValidation(text) {
+  return String(text || '')
+    .replace(/FITSAVER_EXTRACT_FROM_VIDEO/g, '')
+    .replace(/\[object Object\]/g, '')
+    .replace(/^Hashtags:\s*.+$/gim, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function hasFitnessSignal(caption, tags) {
+  const blob = `${caption} ${tags.join(' ')}`;
+  return /FITSAVER_EXTRACT_FROM_VIDEO|#?(fitness|workout|gymgirl|gym|hiit|pilates|yoga|cardio|crossfit|exercise|coreworkout|deepcore|strength|bodyweight)|(\d+\s*min(ute)?s?\s+workouts?)/i.test(
+    blob,
+  );
+}
+
+function isClearlyNotWorkout(caption, tags) {
+  const blob = `${caption} ${tags.join(' ')}`;
+  if (hasFitnessSignal(caption, tags)) return false;
+  return /#?(recipe|recipes|foodie|ootd|fashion|makeup|skincare|travelgram|bookstagram)\b/i.test(blob);
+}
+
+async function validateWorkoutContent(text, hashtags) {
+  const raw = String(text || '');
+  const caption = captionForValidation(raw);
+  const tags = normalizeHashtags([
+    ...normalizeHashtags(hashtags),
+    ...hashtagsFromText(raw),
+  ]);
+
+  console.log('🧠 Validate workout content:', {
+    captionPreview: caption.slice(0, 160),
+    captionLength: caption.length,
+    hashtagCount: tags.length,
+    hashtags: tags.slice(0, 12),
   });
 
-  return JSON.parse(cleanJsonContent(content));
+  // Video imports and incomplete scrapes must not be blocked here.
+  if (/FITSAVER_EXTRACT_FROM_VIDEO/i.test(raw) || hasFitnessSignal(caption, tags)) {
+    return { isWorkout: true, reason: 'Fitness caption, hashtags, or video import' };
+  }
+
+  if (isClearlyNotWorkout(caption, tags)) {
+    return { isWorkout: false, reason: 'Caption and hashtags are not workout related' };
+  }
+
+  // Ambiguous social captions (promo, challenge, truncated OG) go through.
+  // Parse + video processing decide whether there is a real workout.
+  return { isWorkout: true, reason: 'Caption is ambiguous; will check parse/video' };
 }
 
 async function parseWorkoutWithAI(text) {
@@ -102,13 +146,15 @@ Return ONLY valid JSON in this exact format (no markdown, no explanation):
 }
 
 IMPORTANT:
-- Extract EVERY exercise mentioned
+- Extract EVERY exercise that is explicitly written in the source
 - Include exact reps/time for each exercise
 - If individual exercises have sets mentioned (e.g., "3 sets of 10 squats"), put it in that exercise's sets field
 - If there's a global "Complete X sets/rounds" instruction for the ENTIRE workout, include it in the notes field
 - Preserve rest periods in notes
 - Clean up exercise names (proper capitalization)
-- If time is shown as "x 40s", convert to "40 seconds"`,
+- If time is shown as "x 40s", convert to "40 seconds"
+- NEVER invent or guess exercises that are not written in the source
+- If the source contains FITSAVER_EXTRACT_FROM_VIDEO, or has no specific exercise names with reps/time, return "exercises": [] and name "Imported Workout"`,
       },
     ],
     temperature: 0.2,
