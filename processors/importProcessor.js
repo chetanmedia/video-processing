@@ -10,6 +10,7 @@ const { assertImportVideoDurationSec } = require('../utils/importVideoLimit');
 const { isGeminiVideoEnabled } = require('../utils/geminiVideo');
 const { parseSourceKey, resolveSourceKey } = require('../utils/sourceKey');
 const importCache = require('../utils/importCache');
+const fitnessPosts = require('../utils/fitnessPosts');
 
 const FREE_IMPORT_LIMIT = 3;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -275,6 +276,31 @@ module.exports = async function processImportJob(job, supabase, videoQueue) {
       };
     }
 
+    // Same post judged before as not-a-workout: answer from the verdict, free.
+    if (sourceKey) {
+      const verdict = await fitnessPosts.getVerdict(supabase, sourceKey);
+      if (verdict?.verdict === 'unrelated') {
+        await fitnessPosts.markFailed(supabase, workoutId, fitnessPosts.UNRELATED_MESSAGE);
+        await fitnessPosts.notifyUnrelated(supabase, userId, workoutId);
+        throw fitnessPosts.alreadyHandled(fitnessPosts.UNRELATED_MESSAGE);
+      }
+      if (verdict?.verdict === 'fitness') {
+        const saved = await fitnessPosts.markFitnessPending(supabase, workoutId, {
+          title: verdict.title,
+          label: verdict.label,
+          summary: verdict.summary,
+          caption: verdict.caption,
+          displayUrl: verdict.display_url,
+          videoUrl: verdict.video_url,
+          storedVideoUrls: verdict.stored_video_urls,
+        });
+        if (saved) {
+          await fitnessPosts.notifyFitnessPost(supabase, userId, workoutId, verdict.label);
+          throw fitnessPosts.alreadyHandled(fitnessPosts.NOT_WORKOUT_MESSAGE);
+        }
+      }
+    }
+
     console.log(`🌐 Unified import ${job.id}: extracting ${url}`);
     const extracted = await apifyCaption.extractCaption(url);
     if (!sourceKey) {
@@ -435,6 +461,10 @@ module.exports = async function processImportJob(job, supabase, videoQueue) {
       exercises: exercises.length,
     };
   } catch (error) {
+    if (error.alreadyHandled) {
+      if (typeof job.discard === 'function') job.discard();
+      throw error;
+    }
     console.error(`❌ Unified import failed for ${workoutId}:`, error.message);
 
     const maxAttempts = Number(job.opts?.attempts || 1);

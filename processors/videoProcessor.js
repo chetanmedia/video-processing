@@ -1,5 +1,6 @@
 const fetch = require('node-fetch');
 const importCache = require('../utils/importCache');
+const fitnessPosts = require('../utils/fitnessPosts');
 const FormData = require('form-data');
 const JSZip = require('jszip');
 const fs = require('fs');
@@ -127,9 +128,13 @@ module.exports = async function processVideoJob(job, supabase) {
           videoDurationMs: await getVideoDurationMs(playbackUploadPath),
         });
         if (!routine.isWorkout) {
-          const notWorkoutError = new Error('This video does not appear to contain a workout');
-          notWorkoutError.nonRetryable = true;
-          throw notWorkoutError;
+          await handleNonWorkoutVideo(supabase, job, {
+            routine,
+            playbackPath: playbackUploadPath,
+            displayUrl,
+            caption,
+            source,
+          });
         }
         if (routine.exercises.length > 0) {
           workoutData = routine;
@@ -327,6 +332,12 @@ module.exports = async function processVideoJob(job, supabase) {
   } catch (error) {
     if (playbackPathForCleanup && fs.existsSync(playbackPathForCleanup)) {
       await unlink(playbackPathForCleanup).catch(() => {});
+    }
+    // Not-a-workout results were fully recorded already (fitness post or clear message).
+    if (error.alreadyHandled) {
+      if (typeof job.discard === 'function') job.discard();
+      console.log(`💪 ${workoutId}: ${error.message}`);
+      throw error;
     }
     console.error(`❌ Error processing workout ${workoutId}:`, error.message);
 
@@ -824,6 +835,64 @@ Do not invent exercises that are not in the frames or caption.`;
 /**
  * Update workout in Supabase
  */
+/**
+ * Gemini says the video has no routine. Fitness content becomes a pending
+ * "fitness post" the user can keep (video + cover stored, import refunded);
+ * anything else fails with a clear message. Always throws alreadyHandled.
+ */
+async function handleNonWorkoutVideo(supabase, job, { routine, playbackPath, displayUrl, caption, source }) {
+  const { workoutId, userId, sourceKey, quotaConsumed } = job.data || {};
+  const cleanCaption = String(caption || '').replace(/FITSAVER_EXTRACT_FROM_VIDEO/g, '').trim();
+
+  if (routine.contentType !== 'fitness') {
+    await fitnessPosts.markFailed(supabase, workoutId, fitnessPosts.UNRELATED_MESSAGE);
+    await fitnessPosts.saveVerdict(supabase, sourceKey, { verdict: 'unrelated' });
+    await fitnessPosts.notifyUnrelated(supabase, userId, workoutId);
+    throw fitnessPosts.alreadyHandled(fitnessPosts.UNRELATED_MESSAGE);
+  }
+
+  let storedVideoUrls = [];
+  try {
+    const url = playbackPath
+      ? await uploadWorkoutSourceVideo(supabase, { localPath: playbackPath, userId, workoutId, index: 'stitched' })
+      : null;
+    if (url) storedVideoUrls = [url];
+  } catch (error) {
+    console.warn('💪 Fitness post video upload failed:', error.message);
+  }
+
+  let cover = isPermanentWorkoutImageUrl(displayUrl) ? displayUrl : null;
+  if (!cover && displayUrl) {
+    cover = await persistRemoteWorkoutImage(supabase, displayUrl, { userId, workoutId, name: 'cover', source }).catch(() => null);
+  }
+  if (!cover && playbackPath) {
+    const frame = await extractFrameAt(playbackPath, 0).catch(() => null);
+    if (frame) cover = await uploadWorkoutImageDataUrl(supabase, frame, { userId, workoutId, name: 'cover' }).catch(() => null);
+  }
+
+  const post = {
+    title: routine.name || 'Fitness video',
+    label: routine.fitnessLabel || 'Fitness',
+    summary: routine.summary || '',
+    caption: cleanCaption,
+    displayUrl: cover || displayUrl || null,
+    videoUrl: storedVideoUrls[0] || null,
+    storedVideoUrls,
+  };
+  const saved = await fitnessPosts.markFitnessPending(supabase, workoutId, post);
+  if (!saved) {
+    await fitnessPosts.markFailed(supabase, workoutId, fitnessPosts.NOT_WORKOUT_MESSAGE);
+    await fitnessPosts.notifyUnrelated(supabase, userId, workoutId);
+    throw fitnessPosts.alreadyHandled(fitnessPosts.NOT_WORKOUT_MESSAGE);
+  }
+  if (quotaConsumed) await fitnessPosts.refundImportQuota(supabase, userId);
+  if (storedVideoUrls.length) {
+    await fitnessPosts.saveVerdict(supabase, sourceKey, { verdict: 'fitness', ...post });
+  }
+  await fitnessPosts.notifyFitnessPost(supabase, userId, workoutId, post.label);
+  throw fitnessPosts.alreadyHandled(fitnessPosts.NOT_WORKOUT_MESSAGE);
+}
+
 async function updateWorkout(supabase, workoutId, updates) {
   const updateData = {};
 
@@ -855,3 +924,5 @@ async function updateWorkout(supabase, workoutId, updates) {
 
   console.log(`✅ Workout ${workoutId} updated in database`);
 }
+
+module.exports.handleNonWorkoutVideo = handleNonWorkoutVideo; // exposed for tests

@@ -149,6 +149,9 @@ const ROUTINE_SCHEMA = {
   type: 'OBJECT',
   properties: {
     isWorkout: { type: 'BOOLEAN' },
+    contentType: { type: 'STRING', enum: ['workout', 'fitness', 'unrelated'] },
+    fitnessLabel: { type: 'STRING' },
+    summary: { type: 'STRING' },
     name: { type: 'STRING' },
     duration: { type: 'STRING' },
     difficulty: { type: 'STRING', enum: ['Beginner', 'Intermediate', 'Advanced'] },
@@ -195,7 +198,9 @@ Rules:
 - If the video shows the same circuit repeated, list each movement once (first occurrence) and describe the repeats in notes.
 - instructions: one short sentence on how to perform it. cues: up to 3 short form cues.
 - Do not include intros, outros, talking segments, or transitions as movements.
-- If the video is not a workout or exercise demonstration, set isWorkout to false and return no exercises.`;
+- If the video is not a workout or exercise demonstration, set isWorkout to false and return no exercises.
+- contentType: "workout" when it demonstrates exercises to follow; "fitness" when it is about fitness, training, nutrition, mobility, recovery, gym life, motivation or a body transformation but has no routine to follow; "unrelated" for anything else.
+- When contentType is "fitness": fitnessLabel is 1-2 words for the kind of content (e.g. "Nutrition", "Form tips", "Motivation", "Transformation", "Gym vlog", "Mobility", "Recovery", "Training advice"); name is a short descriptive title (max 6 words); summary is 1-2 plain sentences on what the video covers and the key takeaway.`;
 }
 
 async function generateRoutine(config, model, timeoutMs, videoPart, caption) {
@@ -368,7 +373,15 @@ async function analyzeWorkoutVideo({ videoPath, caption, videoDurationMs = 0, mi
     const routine = await generateRoutineWithFallback(config, videoPart, caption);
 
     if (routine?.isWorkout === false) {
-      return { isWorkout: false, exercises: [] };
+      const contentType = routine?.contentType === 'fitness' ? 'fitness' : 'unrelated';
+      return {
+        isWorkout: false,
+        contentType,
+        fitnessLabel: contentType === 'fitness' ? String(routine?.fitnessLabel || 'Fitness').trim().slice(0, 30) : '',
+        name: String(routine?.name || '').trim().slice(0, 80),
+        summary: String(routine?.summary || '').trim().slice(0, 600),
+        exercises: [],
+      };
     }
 
     return {
