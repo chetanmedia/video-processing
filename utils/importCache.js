@@ -1,3 +1,5 @@
+const { isPermanentWorkoutVideoUrl } = require('./videoStorage');
+
 /**
  * Server-side import cache (table `import_cache`, see supabase-import-cache-migration.sql).
  *
@@ -65,6 +67,32 @@ function isReusableExerciseList(exercises) {
   });
 }
 
+/**
+ * 2 = has video mode (permanently stored video + at least one exercise marker),
+ * 1 = usable exercises but no video mode (imports from before video mode, or posts without a video),
+ * 0 = not reusable.
+ */
+function quality(row) {
+  if (!row || !isReusableExerciseList(row.exercises)) return 0;
+  const stored = Array.isArray(row.stored_video_urls) ? row.stored_video_urls : [];
+  const hasStoredVideo = stored.some((url) => isPermanentWorkoutVideoUrl(url)) || isPermanentWorkoutVideoUrl(row.video_url);
+  const hasMarkers = row.exercises.some(
+    (exercise) => exercise && exercise.videoStartMs != null && exercise.videoStartMs >= 0 && exercise.videoMarkerAttached !== false,
+  );
+  return hasStoredVideo && hasMarkers ? 2 : 1;
+}
+
+/**
+ * Reuse only what is as good as a fresh import today: workouts with video mode,
+ * or ones the current pipeline already processed (video_analyzed) that simply
+ * have no video to analyse. Old pre-video-mode copies are skipped, re-imported
+ * once, and replaced in the cache by the better result.
+ */
+function isServeable(row) {
+  const q = quality(row);
+  return q === 2 || (q === 1 && row.video_analyzed === true);
+}
+
 async function getCachedImport(supabase, sourceKey) {
   if (!sourceKey) return null;
   try {
@@ -77,7 +105,11 @@ async function getCachedImport(supabase, sourceKey) {
       warn('cache lookup failed', error);
       return null;
     }
-    if (!data || !isReusableExerciseList(data.exercises)) return null;
+    if (!data) return null;
+    if (!isServeable(data)) {
+      console.log(`♻️ Cached ${sourceKey} has no video mode yet — importing fresh to upgrade it`);
+      return null;
+    }
     return data;
   } catch (error) {
     warn('cache lookup failed', error);
@@ -86,13 +118,16 @@ async function getCachedImport(supabase, sourceKey) {
 }
 
 /**
- * Store a finished import. First writer wins: an existing row is not
- * overwritten, so the cache keeps the original AI result.
+ * Store a finished import. An existing row is replaced only by a better one:
+ * video mode beats no video mode, and a current-pipeline result beats an old one.
+ * `analyzed` = produced by today's pipeline (true for every live import).
  */
-async function saveImportCache(supabase, sourceKey, workout) {
+async function saveImportCache(supabase, sourceKey, workout, { analyzed = false } = {}) {
   if (!sourceKey || !workout) return false;
   const exercises = sanitizeExercises(workout.exercises);
-  if (!isReusableExerciseList(exercises)) return false;
+  const candidate = { ...workout, exercises };
+  const newQuality = quality(candidate);
+  if (newQuality === 0) return false;
 
   const row = {
     source_key: sourceKey,
@@ -110,17 +145,40 @@ async function saveImportCache(supabase, sourceKey, workout) {
     type: workout.type || null,
     child_posts: workout.child_posts || null,
     source_workout_id: workout.id || null,
+    video_analyzed: analyzed || newQuality === 2,
+    updated_at: new Date().toISOString(),
   };
 
   try {
-    const { error } = await supabase
+    const { data: existing, error: readError } = await supabase
       .from('import_cache')
-      .upsert(row, { onConflict: 'source_key', ignoreDuplicates: true });
-    if (error) {
-      warn('cache save failed', error);
+      .select('source_key, exercises, video_url, stored_video_urls, video_analyzed')
+      .eq('source_key', sourceKey)
+      .maybeSingle();
+    if (readError) {
+      warn('cache save failed', readError);
       return false;
     }
-    console.log(`♻️ Cached import ${sourceKey} (from workout ${workout.id || '?'})`);
+    if (existing) {
+      const oldQuality = quality(existing);
+      const better = newQuality > oldQuality || (newQuality === oldQuality && row.video_analyzed && existing.video_analyzed !== true);
+      if (!better) return false;
+    }
+
+    const write = (payload) => (existing
+      ? supabase.from('import_cache').update(payload).eq('source_key', sourceKey)
+      : supabase.from('import_cache').insert(payload));
+    let { error } = await write(row);
+    if (error && /video_analyzed|updated_at/.test(String(error.message))) {
+      // Migration not run yet: save without the newer columns.
+      const { video_analyzed, updated_at, ...legacy } = row;
+      ({ error } = await write(legacy));
+    }
+    if (error) {
+      if (error.code !== '23505') warn('cache save failed', error);
+      return false;
+    }
+    console.log(`♻️ Cached ${sourceKey} from workout ${workout.id || '?'} (${newQuality === 2 ? 'video mode' : 'no video'}${existing ? ', upgraded' : ''})`);
     return true;
   } catch (error) {
     warn('cache save failed', error);
@@ -129,7 +187,7 @@ async function saveImportCache(supabase, sourceKey, workout) {
 }
 
 /** Read the finished workout row back and cache it (used after both import paths). */
-async function cacheWorkoutById(supabase, sourceKey, workoutId) {
+async function cacheWorkoutById(supabase, sourceKey, workoutId, options = {}) {
   if (!sourceKey || !workoutId) return false;
   try {
     const { data, error } = await supabase
@@ -142,7 +200,7 @@ async function cacheWorkoutById(supabase, sourceKey, workoutId) {
       return false;
     }
     if (data.status && data.status !== 'completed') return false;
-    return saveImportCache(supabase, sourceKey, data);
+    return saveImportCache(supabase, sourceKey, data, options);
   } catch (error) {
     warn('cache read-back failed', error);
     return false;
@@ -196,6 +254,8 @@ async function tagWorkoutSourceKey(supabase, workoutId, sourceKey) {
 
 module.exports = {
   getCachedImport,
+  quality,
+  isServeable,
   saveImportCache,
   cacheWorkoutById,
   workoutUpdatesFromCache,

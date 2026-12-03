@@ -422,7 +422,7 @@ module.exports = async function processImportJob(job, supabase, videoQueue) {
 
     if (sourceKey) {
       await importCache.tagWorkoutSourceKey(supabase, workoutId, sourceKey);
-      await importCache.cacheWorkoutById(supabase, sourceKey, workoutId);
+      await importCache.cacheWorkoutById(supabase, sourceKey, workoutId, { analyzed: true });
     }
 
     job.progress(100);
