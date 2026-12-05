@@ -238,6 +238,26 @@ async function recordCacheHit(supabase, sourceKey) {
   }
 }
 
+/**
+ * Permanent per-user import history (table import_history): kept even when the
+ * workout is deleted, so "you imported this before" still works afterwards.
+ */
+async function recordImportHistory(supabase, userId, sourceKey) {
+  if (!userId || !sourceKey) return;
+  try {
+    // Only kept for the accounts on the duplicate-check list.
+    const { isCheckedUser } = require('./duplicateImportCheck');
+    if (!(await isCheckedUser(supabase, userId))) return;
+    const now = new Date().toISOString();
+    const { error } = await supabase
+      .from('import_history')
+      .upsert({ user_id: userId, source_key: sourceKey, last_imported_at: now }, { onConflict: 'user_id,source_key' });
+    if (error) warn('import history save failed', error);
+  } catch (error) {
+    warn('import history save failed', error);
+  }
+}
+
 /** Remember which post a workout came from (ignored if the column doesn't exist yet). */
 async function tagWorkoutSourceKey(supabase, workoutId, sourceKey) {
   if (!workoutId || !sourceKey) return;
@@ -261,6 +281,7 @@ module.exports = {
   workoutUpdatesFromCache,
   recordCacheHit,
   tagWorkoutSourceKey,
+  recordImportHistory,
   sanitizeExercises,
   isReusableExerciseList,
 };

@@ -303,6 +303,7 @@ module.exports = async function processVideoJob(job, supabase) {
     // Make this post free to import for the next user (URL imports only).
     if (sourceKey) {
       await importCache.tagWorkoutSourceKey(supabase, workoutId, sourceKey);
+      await importCache.recordImportHistory(supabase, userId, sourceKey);
       await importCache.cacheWorkoutById(supabase, sourceKey, workoutId, { analyzed: true });
     }
 

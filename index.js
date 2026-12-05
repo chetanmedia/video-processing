@@ -58,6 +58,7 @@ const videoQueue = new Queue('video-processing', process.env.REDIS_URL || 'redis
 // Import job processor
 const processVideoJob = require('./processors/videoProcessor');
 const processImportJob = require('./processors/importProcessor');
+const { findOwnPreviousImport, ALREADY_IMPORTED_MESSAGE } = require('./utils/duplicateImportCheck');
 const { stitchAndStoreWorkoutVideo } = require('./utils/stitchAndStoreWorkoutVideo');
 const workoutOpenAi = require('./utils/workoutOpenAi');
 const apifyCaption = require('./utils/apifyCaption');
@@ -281,6 +282,20 @@ app.post('/api/process-import', async (req, res) => {
       if (insertError) {
         console.error('❌ Could not recreate import placeholder:', insertError.message);
         return res.status(404).json({ error: 'Import placeholder not found for this user' });
+      }
+    }
+
+    // Selected accounts: refuse re-importing a video they already have (no quota used).
+    if (retry !== true) {
+      const previous = await findOwnPreviousImport(supabase, { userId, url, excludeWorkoutId: workoutId });
+      if (previous) {
+        console.log(`🔁 ${userId} already imported ${previous.sourceKey} as ${previous.id}`);
+        return res.status(409).json({
+          error: ALREADY_IMPORTED_MESSAGE,
+          message: ALREADY_IMPORTED_MESSAGE,
+          code: 'ALREADY_IMPORTED',
+          existingWorkoutId: previous.id,
+        });
       }
     }
 

@@ -206,6 +206,7 @@ async function completeFromCache(job, supabase, { workoutId, userId, url, source
     importCache.workoutUpdatesFromCache(cached, { url }),
   );
   await importCache.tagWorkoutSourceKey(supabase, workoutId, sourceKey);
+  await importCache.recordImportHistory(supabase, userId, sourceKey);
   await importCache.recordCacheHit(supabase, sourceKey);
   job.progress(100);
   await notify(supabase, userId, cached.name, true, workoutId);
@@ -448,6 +449,7 @@ module.exports = async function processImportJob(job, supabase, videoQueue) {
 
     if (sourceKey) {
       await importCache.tagWorkoutSourceKey(supabase, workoutId, sourceKey);
+      await importCache.recordImportHistory(supabase, userId, sourceKey);
       await importCache.cacheWorkoutById(supabase, sourceKey, workoutId, { analyzed: true });
     }
 
