@@ -210,7 +210,7 @@ async function completeFromCache(job, supabase, { workoutId, userId, url, source
   await importCache.recordCacheHit(supabase, sourceKey);
   job.progress(100);
   await notify(supabase, userId, cached.name, true, workoutId);
-  return true;
+  return cached.name || 'Imported Workout';
 }
 
 async function enqueueFollowUpVideoJob(videoQueue, {
@@ -267,11 +267,12 @@ module.exports = async function processImportJob(job, supabase, videoQueue) {
 
     // Same post imported before (by anyone)? Reuse it: no Apify/AI/video cost.
     let sourceKey = await resolveImportSourceKey(job, url);
-    if (sourceKey && await completeFromCache(job, supabase, { workoutId, userId, url, sourceKey })) {
+    const cachedName = sourceKey && await completeFromCache(job, supabase, { workoutId, userId, url, sourceKey });
+    if (cachedName) {
       return {
         success: true,
         workoutId,
-        workoutName: 'cached',
+        workoutName: cachedName,
         path: 'cache',
         sourceKey,
       };
@@ -307,11 +308,12 @@ module.exports = async function processImportJob(job, supabase, videoQueue) {
     if (!sourceKey) {
       // Apify returns the canonical post URL even when the share link didn't resolve.
       sourceKey = parseSourceKey(extracted.url) || null;
-      if (sourceKey && await completeFromCache(job, supabase, { workoutId, userId, url, sourceKey })) {
+      const cachedNameAfterApify = sourceKey && await completeFromCache(job, supabase, { workoutId, userId, url, sourceKey });
+      if (cachedNameAfterApify) {
         return {
           success: true,
           workoutId,
-          workoutName: 'cached',
+          workoutName: cachedNameAfterApify,
           path: 'cache',
           sourceKey,
         };

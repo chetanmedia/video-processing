@@ -59,6 +59,7 @@ const videoQueue = new Queue('video-processing', process.env.REDIS_URL || 'redis
 const processVideoJob = require('./processors/videoProcessor');
 const processImportJob = require('./processors/importProcessor');
 const { findOwnPreviousImport, ALREADY_IMPORTED_MESSAGE } = require('./utils/duplicateImportCheck');
+const { findRecentDuplicate } = require('./utils/doubleSubmitGuard');
 const { stitchAndStoreWorkoutVideo } = require('./utils/stitchAndStoreWorkoutVideo');
 const workoutOpenAi = require('./utils/workoutOpenAi');
 const apifyCaption = require('./utils/apifyCaption');
@@ -282,6 +283,20 @@ app.post('/api/process-import', async (req, res) => {
       if (insertError) {
         console.error('❌ Could not recreate import placeholder:', insertError.message);
         return res.status(404).json({ error: 'Import placeholder not found for this user' });
+      }
+    }
+
+    // Same link submitted twice in a row (one share delivered twice): keep only the first.
+    if (retry !== true) {
+      const duplicate = await findRecentDuplicate(supabase, { userId, workoutId, url });
+      if (duplicate) {
+        console.log(`🔂 ${userId}: ${workoutId} duplicates ${duplicate.id} (same link) — refused`);
+        return res.status(409).json({
+          error: 'This import is already in progress',
+          message: 'This import is already in progress',
+          code: 'DUPLICATE_SUBMIT',
+          existingWorkoutId: duplicate.id,
+        });
       }
     }
 
